@@ -433,8 +433,15 @@ def normalize_latex_in_markdown(text: str) -> str:
     # Заменяем устаревший LaTeX-синтаксис {\bf ...} на \mathbf{...} для корректной работы Pandoc
     text = re.sub(r"\{\s*\\bf\s+([^{}]+)\}", r"\\mathbf{\1}", text)
 
-    # Удаляем пустые блочные формулы ($$ $$)
-    text = re.sub(r"\$\$\s*\$\$", "", text)
+    # Удаляем пустые блочные формулы ($$ $$) и убираем пустые строки внутри $$ ... $$
+    # (пустая строка внутри $$ ... $$ ломает распознавание блока в Pandoc)
+    def _clean_block_dollars(match: re.Match[str]) -> str:
+        inner = re.sub(r"\n{2,}", "\n", match.group(1).strip())
+        if not inner:
+            return ""
+        return f"\n\n$$\n{inner}\n$$\n\n"
+
+    text = re.sub(r"\$\$(.*?)\$\$", _clean_block_dollars, text, flags=re.DOTALL)
 
     # Аккуратно очищаем пробелы внутри inline-формул $ ... $, не затрагивая $$ ... $$
     # и не путая закрывающий $ одной формулы с открывающим $ следующей.
@@ -473,6 +480,9 @@ def normalize_latex_in_markdown(text: str) -> str:
                     inner = src[i + 1 : found_end].strip(" \t")
                     if inner and inner != "{}":
                         out.append(f"${inner}$")
+                        # Pandoc tex_math_dollars не считает $ закрывающим, если сразу за ним идёт цифра
+                        if found_end + 1 < n and src[found_end + 1].isdigit():
+                            out.append(" ")
                     i = found_end + 1
                     continue
             out.append(src[i])
