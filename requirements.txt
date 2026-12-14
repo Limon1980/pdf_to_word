@@ -1,0 +1,5 @@
+# Основные зависимости для батчевой конвертации PDF -> Markdown -> DOCX
+# Рекомендуется Python 3.10–3.12 и PyTorch с поддержкой CUDA (для NVIDIA GPU)
+
+marker-pdf>=1.0.0
+pypdf>=4.0.0
