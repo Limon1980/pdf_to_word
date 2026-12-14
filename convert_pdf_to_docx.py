@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -47,6 +48,19 @@ OOM_PATTERNS = (
     "cublas_status_alloc_failed",
     "cuda error: out of memory",
 )
+
+# Поддерживаемые расширения изображений, сохраняемых движками OCR
+IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".svg",
+    ".tif",
+    ".tiff",
+}
 
 
 @dataclass
@@ -97,12 +111,18 @@ def check_external_tools(engine: str, skip_ocr: bool) -> None:
         )
 
     if not skip_ocr:
-        cli_name = "marker_single" if engine == "marker" else "mineru"
-        if shutil.which(cli_name) is None:
+        if engine == "marker":
+            if shutil.which("marker_single") is None:
+                raise RuntimeError(
+                    "Команда 'marker_single' не найдена в PATH. "
+                    "Убедитесь, что виртуальное окружение активировано и пакет "
+                    "'marker-pdf' установлен."
+                )
+        elif shutil.which("mineru-kit") is None and shutil.which("mineru") is None:
             raise RuntimeError(
-                f"Команда '{cli_name}' не найдена в PATH. "
-                f"Убедитесь, что виртуальное окружение активировано и пакет "
-                f"({'marker-pdf' if engine == 'marker' else 'mineru'}) установлен."
+                "Команда 'mineru-kit' (или 'mineru') не найдена в PATH. "
+                "Убедитесь, что виртуальное окружение (например .venv_mineru) активировано "
+                "и пакет 'mineru' установлен."
             )
 
 
@@ -199,6 +219,8 @@ def run_ocr_subprocess(
     batch_dir: Path,
     engine: str,
     force_cpu: bool = False,
+    marker_mode: str | None = None,
+    disable_multiprocessing: bool = False,
 ) -> tuple[bool, str]:
     """
     Запускает marker_single или mineru в отдельном процессе.
@@ -216,16 +238,33 @@ def run_ocr_subprocess(
             "--output_format",
             "markdown",
         ]
+        if marker_mode:
+            cmd.extend(["--mode", marker_mode])
+        if disable_multiprocessing:
+            cmd.append("--disable_multiprocessing")
     else:
-        cmd = [
-            "mineru",
-            "-p",
-            str(chunk_pdf),
-            "-o",
-            str(batch_dir),
-            "-m",
-            "auto",
-        ]
+        if shutil.which("mineru-kit") is not None:
+            cmd = [
+                "mineru-kit",
+                "parse",
+                str(chunk_pdf),
+                "-o",
+                str(batch_dir),
+                "-f",
+                "markdown",
+                "--ocr-mode",
+                "auto",
+            ]
+        else:
+            cmd = [
+                "mineru",
+                "-p",
+                str(chunk_pdf),
+                "-o",
+                str(batch_dir),
+                "-m",
+                "auto",
+            ]
 
     logger.info("Запуск команды: %s (CPU=%s)", " ".join(cmd), force_cpu)
 
@@ -262,6 +301,8 @@ def process_page_range(
     end_page: int,
     engine: str,
     force: bool,
+    marker_mode: str | None = None,
+    disable_multiprocessing: bool = False,
 ) -> list[tuple[int, int, Path]]:
     """
     Обрабатывает диапазон страниц [start_page, end_page].
@@ -282,7 +323,14 @@ def process_page_range(
     chunk_pdf = chunks_dir / f"chunk_{start_page:04d}_{end_page:04d}.pdf"
     split_pdf_chunk(source_pdf, chunk_pdf, start_page, end_page)
 
-    ok, log_text = run_ocr_subprocess(chunk_pdf, batch_dir, engine, force_cpu=False)
+    ok, log_text = run_ocr_subprocess(
+        chunk_pdf,
+        batch_dir,
+        engine,
+        force_cpu=False,
+        marker_mode=marker_mode,
+        disable_multiprocessing=disable_multiprocessing,
+    )
     cleanup_memory()
 
     if ok:
@@ -307,10 +355,26 @@ def process_page_range(
                 end_page,
             )
             left = process_page_range(
-                source_pdf, chunks_dir, batches_dir, start_page, mid, engine, force
+                source_pdf,
+                chunks_dir,
+                batches_dir,
+                start_page,
+                mid,
+                engine,
+                force,
+                marker_mode=marker_mode,
+                disable_multiprocessing=disable_multiprocessing,
             )
             right = process_page_range(
-                source_pdf, chunks_dir, batches_dir, mid + 1, end_page, engine, force
+                source_pdf,
+                chunks_dir,
+                batches_dir,
+                mid + 1,
+                end_page,
+                engine,
+                force,
+                marker_mode=marker_mode,
+                disable_multiprocessing=disable_multiprocessing,
             )
             return left + right
 
@@ -319,7 +383,12 @@ def process_page_range(
             "CUDA OOM на одиночной странице %d. Переключение на CPU.", start_page
         )
         ok_cpu, cpu_log = run_ocr_subprocess(
-            chunk_pdf, batch_dir, engine, force_cpu=True
+            chunk_pdf,
+            batch_dir,
+            engine,
+            force_cpu=True,
+            marker_mode=marker_mode,
+            disable_multiprocessing=disable_multiprocessing,
         )
         cleanup_memory()
         if ok_cpu:
@@ -361,6 +430,12 @@ def normalize_latex_in_markdown(text: str) -> str:
         flags=re.DOTALL,
     )
 
+    # Заменяем устаревший LaTeX-синтаксис {\bf ...} на \mathbf{...} для корректной работы Pandoc
+    text = re.sub(r"\{\s*\\bf\s+([^{}]+)\}", r"\\mathbf{\1}", text)
+
+    # Удаляем пустые блочные формулы ($$ $$)
+    text = re.sub(r"\$\$\s*\$\$", "", text)
+
     # Аккуратно очищаем пробелы внутри inline-формул $ ... $, не затрагивая $$ ... $$
     # и не путая закрывающий $ одной формулы с открывающим $ следующей.
     def _clean_inline_dollars(src: str) -> str:
@@ -396,7 +471,8 @@ def normalize_latex_in_markdown(text: str) -> str:
                     j += 1
                 if found_end != -1:
                     inner = src[i + 1 : found_end].strip(" \t")
-                    out.append(f"${inner}$")
+                    if inner and inner != "{}":
+                        out.append(f"${inner}$")
                     i = found_end + 1
                     continue
             out.append(src[i])
@@ -409,66 +485,165 @@ def normalize_latex_in_markdown(text: str) -> str:
     return text
 
 
+def _extract_md_image_target(raw_target: str) -> str:
+    """Извлекает путь к изображению из содержимого скобок Markdown `![](...)`."""
+    stripped = raw_target.strip()
+    if stripped.startswith("<") and ">" in stripped:
+        return stripped[1 : stripped.index(">")].strip()
+    return stripped.split(None, 1)[0]
+
+
+def _allocate_unique_image_name(
+    images_dir: Path,
+    used_names: set[str],
+    batch_prefix: str,
+    original_name: str,
+) -> str:
+    """
+    Формирует уникальное безопасное имя файла изображения в общей папке images/,
+    исключая перезапись между батчами и подпапками одного батча.
+    """
+    safe_name = original_name.replace(" ", "_")
+    base_stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+
+    candidate = f"{batch_prefix}_{safe_name}"
+    counter = 1
+    while candidate in used_names or (images_dir / candidate).exists():
+        candidate = f"{batch_prefix}_{base_stem}_{counter}{suffix}"
+        counter += 1
+
+    used_names.add(candidate)
+    return candidate
+
+
+def _resolve_batch_image(
+    decoded_rel: str,
+    md_dir: Path,
+    batch_dir: Path,
+) -> Path | None:
+    """Ищет файл изображения относительно папки .md, папки батча или по имени внутри батча."""
+    rel_path = Path(decoded_rel)
+    candidates = [
+        (md_dir / rel_path).resolve(),
+        (batch_dir / rel_path).resolve(),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    # Запасной поиск по имени файла внутри всей папки батча
+    target_name = rel_path.name
+    if target_name and batch_dir.exists():
+        for found in sorted(batch_dir.rglob(target_name)):
+            if found.is_file():
+                return found.resolve()
+
+    return None
+
+
+def _find_batch_root(md_path: Path) -> Path:
+    """Определяет корневую папку батча (batch_XXXX_YYYY) для данного .md файла."""
+    for parent in md_path.parents:
+        if parent.name.startswith("batch_"):
+            return parent
+    return md_path.parent
+
+
 def rewrite_images_and_copy(
     md_text: str,
     md_dir: Path,
-    assets_dir: Path,
+    batch_dir: Path,
+    images_dir: Path,
     batch_prefix: str,
+    used_names: set[str],
 ) -> str:
     """
-    Копирует изображения батча в общую папку assets/ с уникальным префиксом
-    и обновляет ссылки в Markdown, чтобы картинки с разных чанков не перезаписались.
+    Копирует все изображения батча в общую папку images/ с уникальными именами
+    и обновляет ссылки ![](...) в Markdown на images/<имя_файла>.
     """
-    assets_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
     img_pattern = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+    copied_by_src: dict[Path, str] = {}
 
     def _replace(match: re.Match[str]) -> str:
         alt_text = match.group(1)
         raw_target = match.group(2).strip()
 
-        # Внешние ссылки не трогаем
-        if raw_target.startswith(("http://", "https://", "data:")):
+        # Внешние ссылки и встроенные data-URI не трогаем
+        if raw_target.startswith(("http://", "https://", "data:", "#")):
             return match.group(0)
 
-        # Убираем возможный заголовок в кавычках: path/img.png "title"
-        target_path_str = raw_target.split()[0].strip("<>")
+        target_path_str = _extract_md_image_target(raw_target)
         decoded_rel = urllib.parse.unquote(target_path_str)
-        src_img = (md_dir / decoded_rel).resolve()
+        src_img = _resolve_batch_image(decoded_rel, md_dir, batch_dir)
 
-        if not src_img.is_file():
-            logger.warning("Изображение не найдено: %s", src_img)
+        if src_img is None:
+            logger.warning("Изображение не найдено в батче %s: %s", batch_dir.name, decoded_rel)
             return match.group(0)
 
-        new_name = f"{batch_prefix}_{src_img.name}"
-        dst_img = assets_dir / new_name
-        shutil.copy2(src_img, dst_img)
+        if src_img in copied_by_src:
+            new_name = copied_by_src[src_img]
+        else:
+            new_name = _allocate_unique_image_name(
+                images_dir, used_names, batch_prefix, src_img.name
+            )
+            shutil.copy2(src_img, images_dir / new_name)
+            copied_by_src[src_img] = new_name
 
-        return f"![{alt_text}](assets/{new_name})"
+        return f"![{alt_text}](images/{new_name})"
 
-    return img_pattern.sub(_replace, md_text)
+    rewritten_md = img_pattern.sub(_replace, md_text)
+
+    # Копируем также остальные изображения из подпапок батча, даже если они не встретились в Markdown
+    if batch_dir.exists():
+        for img_path in sorted(batch_dir.rglob("*")):
+            if not img_path.is_file() or img_path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            resolved_img = img_path.resolve()
+            if resolved_img in copied_by_src:
+                continue
+            new_name = _allocate_unique_image_name(
+                images_dir, used_names, batch_prefix, img_path.name
+            )
+            shutil.copy2(resolved_img, images_dir / new_name)
+            copied_by_src[resolved_img] = new_name
+
+    return rewritten_md
 
 
 def merge_markdown_batches(
     batch_results: Iterable[tuple[int, int, Path]],
     merged_md_path: Path,
-    assets_dir: Path,
+    images_dir: Path,
 ) -> Path:
-    """Объединяет Markdown-файлы всех батчей в единый документ."""
+    """Объединяет Markdown-файлы всех батчей в единый документ и собирает изображения."""
+    if images_dir.exists():
+        shutil.rmtree(images_dir, ignore_errors=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    used_names: set[str] = set()
     parts: list[str] = []
 
     for start_page, end_page, md_path in sorted(batch_results, key=lambda x: x[0]):
         raw_text = md_path.read_text(encoding="utf-8", errors="replace")
         batch_prefix = f"p{start_page:04d}_{end_page:04d}"
+        batch_dir = _find_batch_root(md_path)
 
         text_with_images = rewrite_images_and_copy(
-            raw_text, md_path.parent, assets_dir, batch_prefix
+            md_text=raw_text,
+            md_dir=md_path.parent,
+            batch_dir=batch_dir,
+            images_dir=images_dir,
+            batch_prefix=batch_prefix,
+            used_names=used_names,
         )
         normalized_text = normalize_latex_in_markdown(text_with_images)
 
         parts.append(f"<!-- Страницы {start_page}-{end_page} -->\n\n{normalized_text.strip()}")
 
     merged_md_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
-    logger.info("Итоговый Markdown сохранён: %s", merged_md_path)
+    logger.info("Итоговый Markdown сохранён: %s (изображений: %d)", merged_md_path, len(used_names))
     return merged_md_path
 
 
@@ -490,7 +665,7 @@ def convert_markdown_to_docx(
         "--from=markdown+tex_math_dollars+tex_math_single_backslash",
         "--to=docx",
         "--standalone",
-        f"--resource-path={work_dir}",
+        f"--resource-path={work_dir.resolve()}",
         "-o",
         str(output_docx),
     ]
@@ -509,6 +684,10 @@ def convert_markdown_to_docx(
 
     if result.returncode != 0:
         raise RuntimeError(f"Pandoc завершился с ошибкой:\n{result.stderr}")
+
+    for line in result.stderr.splitlines():
+        if "could not fetch resource" in line.lower() or "image" in line.lower():
+            logger.warning("Pandoc (изображения): %s", line.strip())
 
     math_warnings = [
         line.strip()
@@ -600,6 +779,23 @@ def parse_args() -> argparse.Namespace:
         help="Движок распознавания PDF в Markdown (marker или mineru).",
     )
     parser.add_argument(
+        "--marker-mode",
+        choices=("auto", "no_ocr", "fast", "balanced", "vllm", "indra", "surya", "accurate"),
+        default=None,
+        help="Режим работы marker_single (например: accurate или surya для GPU-распознавания).",
+    )
+    parser.add_argument(
+        "--disable-multiprocessing",
+        action="store_true",
+        help="Запускать pdftext в marker_single в 1 поток для снижения нагрузки на ЦП.",
+    )
+    parser.add_argument(
+        "--batch-pause",
+        type=int,
+        default=0,
+        help="Пауза в секундах между обработкой батчей для охлаждения GPU (по умолчанию: 0).",
+    )
+    parser.add_argument(
         "--start-page",
         type=int,
         default=None,
@@ -640,7 +836,7 @@ def main() -> int:
     work_dir = Path(args.work_dir)
     chunks_dir = work_dir / "chunks"
     batches_dir = work_dir / "batches"
-    assets_dir = work_dir / "assets"
+    images_dir = work_dir / "images"
     merged_md = work_dir / "book_merged.md"
     report_path = work_dir / "verification_report.json"
 
@@ -672,8 +868,11 @@ def main() -> int:
         if not batch_results:
             raise RuntimeError("Не найдено готовых батчей для режима --skip-ocr.")
     else:
-        for cur_start in range(start_page, end_page + 1, args.batch_size):
+        batch_ranges = list(range(start_page, end_page + 1, args.batch_size))
+        for idx, cur_start in enumerate(batch_ranges):
             cur_end = min(cur_start + args.batch_size - 1, end_page)
+            batch_dir = batches_dir / f"batch_{cur_start:04d}_{cur_end:04d}"
+            was_cached = find_batch_markdown(batch_dir) is not None and not args.force
             logger.info("=== Обработка батча %d–%d из %d ===", cur_start, cur_end, end_page)
             res = process_page_range(
                 source_pdf=input_pdf,
@@ -683,10 +882,18 @@ def main() -> int:
                 end_page=cur_end,
                 engine=args.engine,
                 force=args.force,
+                marker_mode=args.marker_mode,
+                disable_multiprocessing=args.disable_multiprocessing,
             )
             batch_results.extend(res)
+            if args.batch_pause > 0 and not was_cached and idx + 1 < len(batch_ranges):
+                logger.info(
+                    "Пауза %d сек. для охлаждения GPU перед следующим батчем...",
+                    args.batch_pause,
+                )
+                time.sleep(args.batch_pause)
 
-    merge_markdown_batches(batch_results, merged_md, assets_dir)
+    merge_markdown_batches(batch_results, merged_md, images_dir)
 
     ref_doc = Path(args.reference_doc) if args.reference_doc else None
     math_warnings = convert_markdown_to_docx(merged_md, output_docx, work_dir, ref_doc)

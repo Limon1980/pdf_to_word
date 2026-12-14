@@ -2,12 +2,15 @@
 *.pdf
 *.docx
 
-# Рабочая папка с батчами, картинками и логами
+# Рабочие папки с батчами, картинками и логами
 work_output/
+work_output*/
 
 # Виртуальные окружения и кэш Python
 .venv/
+.venv*/
 venv/
+.cache/
 __pycache__/
 *.py[cod]
 *.log

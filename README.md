@@ -28,7 +28,19 @@ pandoc --version
 ```
 
 ### 3. Создание окружения и установка зависимостей
-В папке проекта (`pdf-to-word`):
+
+#### Вариант A: MinerU (рекомендуется для сканов со схемами, таблицами и формулами)
+`MinerU 4.x` на Windows автоматически использует видеокарту (DirectML + Vulkan) **без Docker**, корректно вырезает рисунки/схемы и даёт чистое распознавание формул.
+
+```powershell
+python -m venv .venv_mineru
+.\.venv_mineru\Scripts\Activate.ps1
+pip install --upgrade pip
+pip install -r requirements-mineru.txt
+```
+*(При первом запуске `MinerU` автоматически скачает и закэширует модели весов.)*
+
+#### Вариант B: Marker (`marker-pdf`)
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -39,7 +51,6 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 # Установка marker-pdf и pypdf
 pip install -r requirements.txt
 ```
-*(Если на машине используется `mineru` вместо `marker-pdf`, установите его отдельно и передавайте флаг `--engine mineru`.)*
 
 ---
 
@@ -47,13 +58,17 @@ pip install -r requirements.txt
 
 Положите исходный файл `book.pdf` в корень папки проекта (или укажите путь через `--input`).
 
-### 1. Тестовый прогон (первые 20 страниц)
-Рекомендуется сначала проверить качество распознавания и скорость на небольшом диапазоне:
+### 1. Запуск через MinerU (рекомендуется)
+Тестовый прогон (например, страницы 1–20):
 ```powershell
-python convert_pdf_to_docx.py --input book.pdf --output test_20p.docx --batch-size 20 --start-page 1 --end-page 20
+python convert_pdf_to_docx.py --input book.pdf --output test_20p.docx --work-dir work_output_mineru --engine mineru --start-page 1 --end-page 20
+```
+Полная конвертация всей книги (с паузой 30 сек. между батчами для охлаждения GPU, при необходимости можно `0` или `60`):
+```powershell
+python convert_pdf_to_docx.py --input book.pdf --output book.docx --work-dir work_output_mineru --engine mineru --batch-pause 30
 ```
 
-### 2. Полная конвертация (1000 страниц)
+### 2. Запуск через Marker
 ```powershell
 python convert_pdf_to_docx.py --input book.pdf --output book.docx --batch-size 20
 ```
@@ -61,9 +76,12 @@ python convert_pdf_to_docx.py --input book.pdf --output book.docx --batch-size 2
 ### Полезные флаги
 | Флаг | Назначение |
 | :--- | :--- |
+| `--engine marker\|mineru` | Выбор движка распознавания (по умолчанию `marker`; для `MinerU` укажите `mineru`) |
 | `--batch-size 20` | Размер батча (при частых OOM уменьшите до `10`–`15`, при запасе памяти — до `25`–`30`) |
-| `--engine marker\|mineru` | Выбор движка распознавания (по умолчанию `marker`) |
-| `--skip-ocr` | Пропустить распознавание и только пересобрать `book.docx` из готовых батчей |
+| `--batch-pause 30` | Пауза в секундах между новыми батчами для охлаждения GPU (по умолчанию `0`) |
+| `--marker-mode <mode>` | Режим `marker_single` (`auto`, `fast`, `balanced`, `indra`, `surya`, `accurate`; `surya`/`accurate` требуют Docker) |
+| `--disable-multiprocessing` | Запуск `pdftext` в `marker_single` в 1 поток для снижения нагрузки на ЦП |
+| `--skip-ocr` | Пропустить распознавание и только пересобрать `.docx` из готовых батчей (включая сбор изображений в `images/`) |
 | `--force` | Перезапустить распознавание даже для уже готовых батчей |
 | `--reference-doc style.docx` | Использовать шаблон Word для оформления стилей |
 
